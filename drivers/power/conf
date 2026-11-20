@@ -1,0 +1,3 @@
+driver BATTERY_PM7250B
+	file    bsd/dev/hakios.battery_pm7250b.c
+	help    the dynamic battery fuel gauge of the Redmi Note 10 JE: PM7250B QG raw ADC + DTB LUT

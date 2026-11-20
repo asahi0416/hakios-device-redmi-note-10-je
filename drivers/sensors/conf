@@ -1,0 +1,3 @@
+driver SENSORS_QMC6308
+	file    bsd/dev/hakios.sensors_qmc6308.c
+	help    the magnetometer and 6-axis IMU of the Redmi Note 10 JE: QMC6308 and ICM4x6xx on SSC_QUPV3_SE0

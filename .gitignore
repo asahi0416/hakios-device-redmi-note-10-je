@@ -1,0 +1,10 @@
+# HakiOS device repository gitignore
+fw-*/
+*.bin
+*.img
+*.efi
+*.elf
+*.log
+__pycache__/
+.DS_Store
+*.swp

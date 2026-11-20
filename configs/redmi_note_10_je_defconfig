@@ -1,0 +1,3 @@
+#include common_defconfig
+#include sm4350.config
+#include redmi_note_10_je.config

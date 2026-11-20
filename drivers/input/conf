@@ -1,0 +1,3 @@
+driver NOVATEK_595A
+	file    bsd/dev/hakios.novatek_595a.c
+	help    the touch screen of the Redmi Note 10 JE: Novatek NT36672C (touchscreen=1)

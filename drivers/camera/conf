@@ -1,0 +1,3 @@
+driver CAMERA_S5KGM1ST
+	file    bsd/dev/hakios.camera_s5kgm1st.c
+	help    the 48MP main camera of the Redmi Note 10 JE: Samsung S5KGM1ST on CSID/TFE (cam=1)
