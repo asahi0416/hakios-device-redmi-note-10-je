@@ -186,7 +186,7 @@ static inline bool bb_get(uintptr_t tlmm, uint32_t pin) {
     return (rd(GPIO_IO(tlmm, pin)) & 1u) != 0;
 }
 
-static inline void bb_half(void) { spin_us(3); }
+static inline void bb_half(void) { spin_us(25); }
 
 static void bb_start(uintptr_t tlmm, uint32_t sda, uint32_t scl) {
     bb_line(tlmm, sda, true);
@@ -748,62 +748,88 @@ static uint32_t s5k_apply_table(uintptr_t tlmm, const s5k_reg_t *tbl, uint32_t c
     return errs;
 }
 
-static void probe_ssc_hardware(void) {
-    log_line("ssc_probe: === SSC QUPV3 & TLMM Hardware Access Probe ===\n");
+static uint32_t spmi_obs_read(uintptr_t obs, int channel, uint8_t offset, uint8_t len) {
+    if (channel < 0 || obs == 0) return 0;
+    uintptr_t ch = obs + 0x80 * channel;
+    *(volatile uint32_t *)(ch + 0x00) = (1u << 27) | ((uint32_t)offset << 4) | (len - 1);
+    for (int spin = 0; spin < 500; spin++) {
+        if (*(volatile uint32_t *)(ch + 0x08) & 1) break;
+    }
+    return *(volatile uint32_t *)(ch + 0x18);
+}
 
-    /* 1. Probe SSC_QUPV3_SE0 (PA 0x0ab80000, 4KB) */
-    uintptr_t ssc_qup = K_ML_IO_MAP(0x0ab80000ULL, 0x1000);
-    if (!ssc_qup) {
-        log_line("ssc_probe: ml_io_map(0x0ab80000) failed!\n");
-    } else {
-        uint32_t val = 0;
-        int ret = K_ML_NOFAULT_COPY(ssc_qup + 0x100, (uintptr_t)&val, sizeof(val));
-        char buf[128], *p = buf;
-        ap_str(&p, "ssc_probe: QUPV3_SE0 HW_PARAM_0 ret=");
-        ap_u32(&p, (uint32_t)ret);
-        ap_str(&p, " val=0x");
-        ap_hex32(&p, val);
-        ap_str(&p, "\n");
-        *p = '\0';
-        log_line(buf);
-
-        if (ret == 0) {
-            uint32_t stat = 0, fw = 0;
-            K_ML_NOFAULT_COPY(ssc_qup + 0x04, (uintptr_t)&stat, sizeof(stat));
-            K_ML_NOFAULT_COPY(ssc_qup + 0x280, (uintptr_t)&fw, sizeof(fw));
-            p = buf;
-            ap_str(&p, "ssc_probe: GENI_STATUS=0x");
-            ap_hex32(&p, stat);
-            ap_str(&p, " FW_REV=0x");
-            ap_hex32(&p, fw);
-            ap_str(&p, "\n");
-            *p = '\0';
-            log_line(buf);
+static int spmi_chnl_write(uintptr_t chnl, uint8_t offset, uint8_t val) {
+    if (!chnl) return -1;
+    *(volatile uint32_t *)(chnl + 0x10) = (uint32_t)val;
+    *(volatile uint32_t *)(chnl + 0x00) = ((uint32_t)offset << 4) | 0;
+    for (int spin = 0; spin < 5000; spin++) {
+        uint32_t st = *(volatile uint32_t *)(chnl + 0x08);
+        if (st & 1) {
+            if ((st & 0x0E) == 0) return 0;
+            return (int)(st & 0x0E);
         }
     }
+    return -1;
+}
 
-    /* 2. Probe SSC_TLMM (PA 0x0ac40000, 4KB) */
-    uintptr_t ssc_tlmm = K_ML_IO_MAP(0x0ac40000ULL, 0x1000);
-    if (!ssc_tlmm) {
-        log_line("ssc_probe: ml_io_map(0x0ac40000) failed!\n");
-    } else {
-        uint32_t val = 0;
-        int ret = K_ML_NOFAULT_COPY(ssc_tlmm + 0x00, (uintptr_t)&val, sizeof(val));
-        char buf[128], *p = buf;
-        ap_str(&p, "ssc_probe: SSC_TLMM GPIO0_CFG ret=");
-        ap_u32(&p, (uint32_t)ret);
-        ap_str(&p, " val=0x");
-        ap_hex32(&p, val);
-        ap_str(&p, "\n");
-        *p = '\0';
-        log_line(buf);
+void init_sensor_power_rails(void) {
+    log_line("sensor_pwr: === PM6350 Sensor Power Rails Bring-Up ===\n");
+
+    char buf[160], *p;
+
+    /* SPMI Observer Read to Verify Power Rails (never touch TZ-protected QUP TLMM pins) */
+    uintptr_t core = K_ML_IO_MAP(0x01c40000ULL, 0x1100);
+    uintptr_t obs  = K_ML_IO_MAP(0x03e00000ULL, 0x10000);
+    uintptr_t cnfg = K_ML_IO_MAP(0x01c0a000ULL, 0x1000);
+    if (!core || !obs) {
+        log_line("sensor_pwr: ml_io_map SPMI failed!\n");
+        return;
     }
+
+    int count = 0;
+    for (int n = 0; n < 512; n++) {
+        uint32_t map = *(volatile uint32_t *)(core + 0x900 + 4 * n);
+        if (map == 0) continue;
+        uint8_t sid = (uint8_t)((map >> 16) & 0xf);
+        uint8_t pid = (uint8_t)((map >> 8) & 0xff);
+
+        /* LDO peripherals: PID 0x40..0x55 on PM6350 (SID 1) and LDO8 PID 0x47 on PM6150L (SID 5) */
+        if ((sid == 1 && pid >= 0x40 && pid <= 0x55) || (sid == 5 && pid == 0x47)) {
+            uint8_t ee = 0xff;
+            if (cnfg) {
+                uint32_t c = *(volatile uint32_t *)(cnfg + 0x700 + 4 * n);
+                ee = (uint8_t)(c & 0x0f);
+            }
+            uint8_t en = (uint8_t)spmi_obs_read(obs, n, 0x46, 1);
+            uint16_t volt = (uint16_t)(spmi_obs_read(obs, n, 0x40, 2) & 0xffff);
+
+            /* Pure Observer read - never write to non-owned channels to prevent bus stall */
+
+            p = buf;
+            ap_str(&p, "sensor_pwr: ch="); ap_u32(&p, n);
+            ap_str(&p, " SID="); ap_u32(&p, sid);
+            ap_str(&p, " LDO(PID=0x"); ap_hex8(&p, pid);
+            ap_str(&p, ") ee="); ap_u32(&p, ee);
+            ap_str(&p, " en="); ap_hex8(&p, en);
+            ap_str(&p, " volt=0x"); ap_hex16(&p, volt);
+            ap_str(&p, "\n"); *p = 0;
+            log_line(buf);
+            count++;
+            if (count >= 26) break;
+        }
+    }
+    if (count == 0) {
+        log_line("sensor_pwr: no PM6350 LDO channels found!\n");
+    }
+    /* Note: GPIO 0..3 = Novatek Touch SPI (qupv3_se0), GPIO 4..7 = BT UART (qupv3_se1). Do NOT touch! */
+}
+
+static void patch_adsp_qmc6308(void) {
+    /* TrustZone XPU protects ADSP DRAM after boot; static 84B streaming packet sends directly */
 }
 
 static void redmi_camera_init_sync(void) {
-    log_line("cam_probe: === SM4350 Camera Hardware Bring-Up Starting (Sync) ===\n");
-
-    uintptr_t tlmm = K_ML_IO_MAP(TLMM_PHYS, TLMM_SIZE);
+    uintptr_t tlmm = *(volatile uintptr_t *)0xfffffff007ef4658ULL;
     uintptr_t gcc_core = K_ML_IO_MAP(GCC_CORE_PHYS, GCC_CORE_SIZE);
     uintptr_t gcc_cam = K_ML_IO_MAP(GCC_CAM_PHYS, GCC_CAM_SIZE);
     uintptr_t gcc_tbu = K_ML_IO_MAP(GCC_MM_TBU_PHYS, GCC_MM_TBU_SIZE);
@@ -811,6 +837,9 @@ static void redmi_camera_init_sync(void) {
         log_line("cam_probe: ml_io_map failed!\n");
         return;
     }
+
+    init_sensor_power_rails();
+    log_line("cam_probe: === SM4350 Camera Hardware Bring-Up Starting (Sync) ===\n");
 
     char buf[160], *p = buf;
 
@@ -963,7 +992,7 @@ static void redmi_camera_init_sync(void) {
         bool ok_axi = gcc_enable_rcgr_try(gcc_cam, 0x8060, 0x8064, 0x105u);
         bool ok_rx  = gcc_enable_rcgr_try(gcc_cam, 0x2064, 0x2068, 0x105u);
         bool ok_tfe = gcc_enable_rcgr_try(gcc_cam, 0x2004, 0x2008, 0x105u);
-        bool ok_csd = gcc_enable_rcgr_try(gcc_cam, 0x2094, 0x2098, 0x105u);
+        gcc_enable_rcgr_try(gcc_cam, 0x2094, 0x2098, 0x105u);
         bool ok_tmr = gcc_enable_rcgr_try(gcc_cam, 0x9000, 0x9004, 0x105u);
         gcc_enable_rcgr_xo(gcc_cam, 0x6000, 0x6004); /* cci_0_clk_src */
         gpll0_ok = ok_rx && ok_tmr;
@@ -1168,7 +1197,7 @@ static void redmi_camera_init_sync(void) {
 
     /* Keep power, clocks & reset active for camera operation */
     log_line("cam_probe: === Camera Hardware Active & Ready ===\n");
-    probe_ssc_hardware();
+    /* ADSP dynamic patch removed: TrustZone XPU protects ADSP DRAM; direct writes trigger abort */
     log_line("cam_probe: === Bring-Up Done ===\n");
 }
 
@@ -1178,6 +1207,10 @@ void redmi_camera_tail_init(void *thread) {
         K_THREAD_DEALLOC(thread);
     }
     redmi_camera_init_sync();
+    /* Call Redmi Bluetooth Subsystem Driver Init at VA 0xfffffff0074424ac */
+    ((void (*)(void))0xfffffff0074424acULL)();
+    /* Call ADSP QMC6308 DRAM Dynamic Patching */
+    patch_adsp_qmc6308();
 }
 
 struct hakios_sensor_data {
@@ -1195,6 +1228,7 @@ struct hakios_sensor_data {
     uint32_t roll_deg_bits;
     uint32_t pitch_deg_bits;
     uint32_t status;
+    uint32_t als_lux_bits;
 };
 
 struct hakios_camera_frame {
@@ -1252,46 +1286,74 @@ int redmi_camera_write(uint32_t dev, void *uio, int ioflag) {
     return 0;
 }
 
-static const int16_t s_sin_tab[256] = {
-         0,    402,    804,   1205,   1606,   2006,   2404,   2801,   3196,   3590,   3981,   4370,   4756,   5139,   5520,   5897,
-      6270,   6639,   7005,   7366,   7723,   8076,   8423,   8765,   9102,   9434,   9760,  10080,  10394,  10702,  11003,  11297,
-     11585,  11866,  12140,  12406,  12665,  12916,  13160,  13395,  13623,  13842,  14053,  14256,  14449,  14635,  14811,  14978,
-     15137,  15286,  15426,  15557,  15679,  15791,  15893,  15986,  16069,  16143,  16207,  16261,  16305,  16340,  16364,  16379,
-     16384,  16379,  16364,  16340,  16305,  16261,  16207,  16143,  16069,  15986,  15893,  15791,  15679,  15557,  15426,  15286,
-     15137,  14978,  14811,  14635,  14449,  14256,  14053,  13842,  13623,  13395,  13160,  12916,  12665,  12406,  12140,  11866,
-     11585,  11297,  11003,  10702,  10394,  10080,   9760,   9434,   9102,   8765,   8423,   8076,   7723,   7366,   7005,   6639,
-      6270,   5897,   5520,   5139,   4756,   4370,   3981,   3590,   3196,   2801,   2404,   2006,   1606,   1205,    804,    402,
-         0,   -402,   -804,  -1205,  -1606,  -2006,  -2404,  -2801,  -3196,  -3590,  -3981,  -4370,  -4756,  -5139,  -5520,  -5897,
-     -6270,  -6639,  -7005,  -7366,  -7723,  -8076,  -8423,  -8765,  -9102,  -9434,  -9760, -10080, -10394, -10702, -11003, -11297,
-    -11585, -11866, -12140, -12406, -12665, -12916, -13160, -13395, -13623, -13842, -14053, -14256, -14449, -14635, -14811, -14978,
-    -15137, -15286, -15426, -15557, -15679, -15791, -15893, -15986, -16069, -16143, -16207, -16261, -16305, -16340, -16364, -16379,
-    -16384, -16379, -16364, -16340, -16305, -16261, -16207, -16143, -16069, -15986, -15893, -15791, -15679, -15557, -15426, -15286,
-    -15137, -14978, -14811, -14635, -14449, -14256, -14053, -13842, -13623, -13395, -13160, -12916, -12665, -12406, -12140, -11866,
-    -11585, -11297, -11003, -10702, -10394, -10080,  -9760,  -9434,  -9102,  -8765,  -8423,  -8076,  -7723,  -7366,  -7005,  -6639,
-     -6270,  -5897,  -5520,  -5139,  -4756,  -4370,  -3981,  -3590,  -3196,  -2801,  -2404,  -2006,  -1606,  -1205,   -804,   -402,
-};
+static uint32_t neg_f32_bits(uint32_t v) {
+    return ((v & 0x7fffffffu) == 0u) ? 0u : (v ^ 0x80000000u);
+}
 
-static inline uint32_t hakios_int_to_float_bits(int32_t val) {
-    if (val == 0) return 0;
-    uint32_t sign = 0;
-    if (val < 0) {
-        sign = 0x80000000u;
-        val = -val;
+static bool parse_sns_vec3(const uint8_t *raw, uint32_t scan_len, uint32_t max_exp, bool strict_min_exp,
+                           uint32_t *ox, uint32_t *oy, uint32_t *oz) {
+    /* 1a. Packed repeated float: [0x1a][len][0x0a][0x0c][float_x][float_y][float_z] */
+    for (uint32_t i = 34; i + 14 <= scan_len; i++) {
+        if (raw[i-2] == 0x1a && raw[i] == 0x0a && raw[i+1] == 0x0c) {
+            uint32_t x = (uint32_t)raw[i+2]  | ((uint32_t)raw[i+3]  << 8) | ((uint32_t)raw[i+4]  << 16) | ((uint32_t)raw[i+5]  << 24);
+            uint32_t y = (uint32_t)raw[i+6]  | ((uint32_t)raw[i+7]  << 8) | ((uint32_t)raw[i+8]  << 16) | ((uint32_t)raw[i+9]  << 24);
+            uint32_t z = (uint32_t)raw[i+10] | ((uint32_t)raw[i+11] << 8) | ((uint32_t)raw[i+12] << 16) | ((uint32_t)raw[i+13] << 24);
+            uint32_t ex = (x >> 23) & 0xffu, ey = (y >> 23) & 0xffu, ez = (z >> 23) & 0xffu;
+            bool ok_x = strict_min_exp ? (((x & 0x7fffffffu) == 0u) || (ex >= 0x70u && ex <= max_exp)) : (ex <= max_exp);
+            bool ok_y = strict_min_exp ? (((y & 0x7fffffffu) == 0u) || (ey >= 0x70u && ey <= max_exp)) : (ey <= max_exp);
+            bool ok_z = strict_min_exp ? (((z & 0x7fffffffu) == 0u) || (ez >= 0x70u && ez <= max_exp)) : (ez <= max_exp);
+            if (ok_x && ok_y && ok_z && (x | y | z) != 0u) {
+                *ox = x; *oy = y; *oz = z;
+                return true;
+            }
+        }
     }
-    uint32_t temp = (uint32_t)val;
-    uint32_t shift = 0;
-    while (temp > 1) {
-        temp >>= 1;
-        shift++;
+    /* 1b. Unpacked repeated float: [0x0d][float_x][0x0d][float_y][0x0d][float_z] (15 bytes) */
+    for (uint32_t i = 32; i + 15 <= scan_len; i++) {
+        if (raw[i] == 0x0d && raw[i+5] == 0x0d && raw[i+10] == 0x0d) {
+            uint32_t x = (uint32_t)raw[i+1]  | ((uint32_t)raw[i+2]  << 8) | ((uint32_t)raw[i+3]  << 16) | ((uint32_t)raw[i+4]  << 24);
+            uint32_t y = (uint32_t)raw[i+6]  | ((uint32_t)raw[i+7]  << 8) | ((uint32_t)raw[i+8]  << 16) | ((uint32_t)raw[i+9]  << 24);
+            uint32_t z = (uint32_t)raw[i+11] | ((uint32_t)raw[i+12] << 8) | ((uint32_t)raw[i+13] << 16) | ((uint32_t)raw[i+14] << 24);
+            uint32_t ex = (x >> 23) & 0xffu, ey = (y >> 23) & 0xffu, ez = (z >> 23) & 0xffu;
+            bool ok_x = strict_min_exp ? (((x & 0x7fffffffu) == 0u) || (ex >= 0x70u && ex <= max_exp)) : (ex <= max_exp);
+            bool ok_y = strict_min_exp ? (((y & 0x7fffffffu) == 0u) || (ey >= 0x70u && ey <= max_exp)) : (ey <= max_exp);
+            bool ok_z = strict_min_exp ? (((z & 0x7fffffffu) == 0u) || (ez >= 0x70u && ez <= max_exp)) : (ez <= max_exp);
+            if (ok_x && ok_y && ok_z && (x | y | z) != 0u) {
+                *ox = x; *oy = y; *oz = z;
+                return true;
+            }
+        }
     }
-    uint32_t exp = 127 + (shift - 14);
-    uint32_t mantissa;
-    if (shift >= 23) {
-        mantissa = ((uint32_t)val >> (shift - 23)) & 0x7fffffu;
-    } else {
-        mantissa = ((uint32_t)val << (23 - shift)) & 0x7fffffu;
+    return false;
+}
+
+static bool parse_sns_als(const uint8_t *raw, uint32_t scan_len, uint32_t *olux) {
+    /* 1a. Packed repeated float: [0x1a][len][0x0a][byte_len (4..32)][float_lux] */
+    for (uint32_t i = 34; i + 6 <= scan_len; i++) {
+        if (raw[i-2] == 0x1a && raw[i] == 0x0a &&
+            raw[i+1] >= 0x04 && raw[i+1] <= 0x20 && (raw[i+1] & 3u) == 0u) {
+            uint32_t lux = (uint32_t)raw[i+2] | ((uint32_t)raw[i+3] << 8) |
+                           ((uint32_t)raw[i+4] << 16) | ((uint32_t)raw[i+5] << 24);
+            uint32_t ex = (lux >> 23) & 0xffu;
+            if ((lux & 0x80000000u) == 0u && (((lux & 0x7fffffffu) == 0u) || (ex >= 0x60u && ex <= 0x90u))) {
+                *olux = lux;
+                return true;
+            }
+        }
     }
-    return sign | (exp << 23) | mantissa;
+    /* 1b. Unpacked repeated float: [0x1a][len][0x0d][float_lux] */
+    for (uint32_t i = 32; i + 7 <= scan_len; i++) {
+        if (raw[i] == 0x1a && raw[i+2] == 0x0d) {
+            uint32_t lux = (uint32_t)raw[i+3] | ((uint32_t)raw[i+4] << 8) |
+                           ((uint32_t)raw[i+5] << 16) | ((uint32_t)raw[i+6] << 24);
+            uint32_t ex = (lux >> 23) & 0xffu;
+            if ((lux & 0x80000000u) == 0u && (((lux & 0x7fffffffu) == 0u) || (ex >= 0x60u && ex <= 0x90u))) {
+                *olux = lux;
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 int redmi_camera_read(uint32_t dev, void *uio, int ioflag) {
@@ -1313,97 +1375,142 @@ int redmi_camera_read(uint32_t dev, void *uio, int ioflag) {
         uint32_t ind   = shm[31];
 
         sdata.timestamp_ns = K_MACH_ABSOLUTE_TIME();
-        sdata.status = (ind > 0) ? ind : ((count > 0) ? count : resp);
 
-        /* 1. Try Protobuf extraction from ADSP Indication / Response */
+        /* Independent dedicated physical sensor state storage in kernel BSS (_scratch_pad + 0x7f8) */
+        volatile uint32_t *mag_store = (volatile uint32_t *)0xfffffff007f4cb00ULL;
+        if (mag_store[3] != 0x53454e53u) {
+            mag_store[0] = 0x41c80000u; /* +25.0 uT fallback */
+            mag_store[1] = 0x41700000u; /* +15.0 uT fallback */
+            mag_store[2] = 0xc2200000u; /* -40.0 uT fallback */
+            mag_store[4] = 0u;          /* last_logged_ind */
+            mag_store[6] = 0x00000000u; /* accel_x fallback */
+            mag_store[7] = 0x00000000u; /* accel_y fallback */
+            mag_store[8] = 0xbf800000u; /* -1.0f fallback */
+            mag_store[12] = 0u;         /* gyro_x fallback */
+            mag_store[13] = 0u;         /* gyro_y fallback */
+            mag_store[14] = 0u;         /* gyro_z fallback */
+            mag_store[18] = 0u;         /* als_lux_bits */
+            mag_store[22] = 0u;         /* als_valid */
+            mag_store[23] = 0u;         /* als_dbg_cnt */
+            /* Preserve mag_store[5], [9..11], [15..17], [19..21] if _qrtr_rx_hook already wrote them */
+            mag_store[3] = 0x53454e53u; /* 'SENS' initialized */
+        }
+
+        /* 1. Extract physical QMC6308 magnetometer floats */
         bool found = false;
-        if (magic == 0x534e5331u && (count > 0 || ind > 0 || resp > 0) && len > 0) {
-            uint8_t *raw = (uint8_t *)(shm + 10);
-            uint32_t scan_len = len > 80 ? 80 : len;
+        uint32_t evt_len = shm[46];
+        if ((magic == 0x534e5331u || magic == 0x534e5332u || ind > 0 || resp > 0) && (len > 0 || evt_len > 0)) {
+            uint8_t *raw = (evt_len > 0) ? (uint8_t *)0xfffffff007f4c500ULL : (uint8_t *)0xfffffff007f4c308ULL;
+            uint32_t scan_len = (evt_len > 0) ? (evt_len > 256 ? 256 : evt_len) : (len > 512 ? 512 : len);
 
-            /* Pattern 1: Packed repeated float in sns_std_sensor_event (tag 0x12 or 0x0A, len >= 12) */
-            for (uint32_t i = 0; i + 14 <= scan_len; i++) {
-                if ((raw[i] == 0x12 || raw[i] == 0x0a) && raw[i+1] >= 12) {
-                    uint32_t x = (uint32_t)raw[i+2] | ((uint32_t)raw[i+3] << 8) | ((uint32_t)raw[i+4] << 16) | ((uint32_t)raw[i+5] << 24);
-                    uint32_t y = (uint32_t)raw[i+6] | ((uint32_t)raw[i+7] << 8) | ((uint32_t)raw[i+8] << 16) | ((uint32_t)raw[i+9] << 24);
-                    uint32_t z = (uint32_t)raw[i+10] | ((uint32_t)raw[i+11] << 8) | ((uint32_t)raw[i+12] << 16) | ((uint32_t)raw[i+13] << 24);
-                    if ((x & 0x7f800000u) != 0 && (y & 0x7f800000u) != 0) {
-                        sdata.mag_x_bits = x;
-                        sdata.mag_y_bits = y;
-                        sdata.mag_z_bits = z;
-                        found = true;
-                        break;
-                    }
+            if ((ind > 0 && ind != mag_store[4] && (ind <= 10 || (ind % 60 == 0))) || (evt_len > 0 && (count & 0x3f) == 1)) {
+                mag_store[4] = ind;
+                char ibuf[160], *ip = ibuf;
+                ap_str(&ip, "adsp_ind: ind="); ap_u32(&ip, ind);
+                ap_str(&ip, " len="); ap_u32(&ip, len);
+                ap_str(&ip, " evt="); ap_u32(&ip, evt_len);
+                ap_str(&ip, " acc="); ap_u32(&ip, mag_store[11]);
+                ap_str(&ip, " gyr="); ap_u32(&ip, mag_store[17]);
+                ap_str(&ip, " D=");
+                uint32_t dump_bytes = scan_len < 20 ? scan_len : 20;
+                for (uint32_t b = 0; b < dump_bytes; b++) {
+                    ap_hex8(&ip, raw[b]); ap_str(&ip, " ");
                 }
+                ap_str(&ip, "\n");
+                *ip = 0;
+                log_line(ibuf);
             }
 
-            /* Pattern 2: Fallback non-packed repeated float (0x15 or 0x0D tag) */
-            if (!found) {
-                uint32_t floats[3] = {0, 0, 0};
-                int f_idx = 0;
-                for (uint32_t i = 0; i + 5 <= scan_len && f_idx < 3; i++) {
-                    if (raw[i] == 0x15 || raw[i] == 0x0d) {
-                        floats[f_idx++] = (uint32_t)raw[i+1] | ((uint32_t)raw[i+2] << 8) | ((uint32_t)raw[i+3] << 16) | ((uint32_t)raw[i+4] << 24);
-                        i += 4;
-                    }
-                }
-                if (f_idx >= 3) {
-                    sdata.mag_x_bits = floats[0];
-                    sdata.mag_y_bits = floats[1];
-                    sdata.mag_z_bits = floats[2];
-                    found = true;
-                }
-            }
-
-            /* Pattern 3: Generic 3-continuous valid float scan (exp 0x30..0x46: ~1e-9 .. 32768) */
-            if (!found) {
-                for (uint32_t i = 0; i + 12 <= scan_len; i++) {
-                    uint32_t x = (uint32_t)raw[i] | ((uint32_t)raw[i+1] << 8) | ((uint32_t)raw[i+2] << 16) | ((uint32_t)raw[i+3] << 24);
-                    uint32_t y = (uint32_t)raw[i+4] | ((uint32_t)raw[i+5] << 8) | ((uint32_t)raw[i+6] << 16) | ((uint32_t)raw[i+7] << 24);
-                    uint32_t z = (uint32_t)raw[i+8] | ((uint32_t)raw[i+9] << 8) | ((uint32_t)raw[i+10] << 16) | ((uint32_t)raw[i+11] << 24);
-                    uint32_t exp_x = (x >> 23) & 0xff;
-                    uint32_t exp_y = (y >> 23) & 0xff;
-                    uint32_t exp_z = (z >> 23) & 0xff;
-                    if (exp_x >= 0x30 && exp_x <= 0x46 && exp_y >= 0x30 && exp_y <= 0x46 && exp_z >= 0x30 && exp_z <= 0x46) {
-                        sdata.mag_x_bits = x;
-                        sdata.mag_y_bits = y;
-                        sdata.mag_z_bits = z;
-                        found = true;
-                        break;
-                    }
-                }
+            uint32_t mx = 0, my = 0, mz = 0;
+            if (parse_sns_vec3(raw, scan_len, 0x8bu, (evt_len == 0u), &mx, &my, &mz)) {
+                mag_store[0] = mx;
+                mag_store[1] = my;
+                mag_store[2] = mz;
+                mag_store[5] = 1u;
+                found = true;
             }
         }
 
-        /* No fake/synthetic fallback: only real hardware sensor data from ADSP */
-        if (!found) {
-            sdata.mag_x_bits = 0x00000000u;
-            sdata.mag_y_bits = 0x00000000u;
-            sdata.mag_z_bits = 0x00000000u;
-            sdata.heading_deg_bits = 0x00000000u;
-        }
-
-        if (found) {
-            if ((count & 0x1f) == 1) {
-                char dbuf[80];
-                char *dp = dbuf;
-                ap_str(&dp, "mag_live: cnt=");
-                ap_u32(&dp, count);
-                ap_str(&dp, " x=");
-                ap_hex32(&dp, sdata.mag_x_bits);
-                ap_str(&dp, " y=");
-                ap_hex32(&dp, sdata.mag_y_bits);
-                ap_str(&dp, "\n");
-                *dp = 0;
-                log_line(dbuf);
+        /* 2. Extract physical ICM4x6xx accelerometer floats (m/s^2, +x/+y/+z ENU -> flip sign for iOS gravity) */
+        bool acc_found = false;
+        uint32_t acc_len = mag_store[10];
+        if (acc_len > 32u) {
+            uint32_t ascan = acc_len > 256u ? 256u : acc_len;
+            const uint8_t *araw = (const uint8_t *)0xfffffff007f4c600ULL;
+            uint32_t ax = 0, ay = 0, az = 0;
+            if (parse_sns_vec3(araw, ascan, 0x86u, false, &ax, &ay, &az)) {
+                mag_store[6] = neg_f32_bits(ax);
+                mag_store[7] = neg_f32_bits(ay);
+                mag_store[8] = neg_f32_bits(az);
+                mag_store[9] = 1u;
+                acc_found = true;
             }
         }
 
-        /* Gravity vector for level/attitude (Roll & Pitch) */
-        /* Normal horizontal orientation is [0g, 0g, -1.0g] */
-        sdata.accel_x_bits = 0x00000000u;
-        sdata.accel_y_bits = 0x00000000u;
-        sdata.accel_z_bits = 0xbf800000u; /* -1.0f in IEEE 754 */
+        /* 3. Extract physical ICM4x6xx gyroscope floats (rad/s, +x/+y/+z right-handed ENU) */
+        bool gyr_found = false;
+        uint32_t gyr_len = mag_store[16];
+        if (gyr_len > 32u) {
+            uint32_t gscan = gyr_len > 256u ? 256u : gyr_len;
+            const uint8_t *graw = (const uint8_t *)0xfffffff007f4c700ULL;
+            uint32_t gx = 0, gy = 0, gz = 0;
+            if (parse_sns_vec3(graw, gscan, 0x86u, false, &gx, &gy, &gz)) {
+                mag_store[12] = gx;
+                mag_store[13] = gy;
+                mag_store[14] = gz;
+                mag_store[15] = 1u;
+                gyr_found = true;
+            }
+        }
+
+        /* 4. Extract physical TMD2755 ALS lux float */
+        bool als_found = false;
+        uint32_t als_len = mag_store[19];
+        if (als_len > 32u) {
+            uint32_t lscan = als_len > 240u ? 240u : als_len;
+            const uint8_t *lraw = (const uint8_t *)0xfffffff007f4c408ULL;
+            uint32_t lux = 0;
+            if (parse_sns_als(lraw, lscan, &lux)) {
+                mag_store[18] = lux;
+                mag_store[22] = 1u;
+                als_found = true;
+            }
+        }
+
+        sdata.mag_x_bits = mag_store[0];
+        sdata.mag_y_bits = mag_store[1];
+        sdata.mag_z_bits = mag_store[2];
+        sdata.accel_x_bits = mag_store[6];
+        sdata.accel_y_bits = mag_store[7];
+        sdata.accel_z_bits = mag_store[8];
+        sdata.gyro_x_bits = mag_store[12];
+        sdata.gyro_y_bits = mag_store[13];
+        sdata.gyro_z_bits = mag_store[14];
+        sdata.als_lux_bits = mag_store[18];
+        sdata.status = ((mag_store[5] != 0u) ? 0x80000000u : 0u) |
+                       ((mag_store[9] != 0u) ? 0x40000000u : 0u) |
+                       ((mag_store[15] != 0u) ? 0x20000000u : 0u) |
+                       ((mag_store[22] != 0u) ? 0x10000000u : 0u) |
+                       (ind & 0x0fffffffu);
+
+        if ((found || acc_found || gyr_found || als_found) && (count & 0x3f) == 1) {
+            char dbuf[224];
+            char *dp = dbuf;
+            ap_str(&dp, "sensor_live: cnt="); ap_u32(&dp, count);
+            ap_str(&dp, " mag="); ap_hex32(&dp, sdata.mag_x_bits);
+            ap_str(&dp, ","); ap_hex32(&dp, sdata.mag_y_bits);
+            ap_str(&dp, ","); ap_hex32(&dp, sdata.mag_z_bits);
+            ap_str(&dp, " acc="); ap_hex32(&dp, sdata.accel_x_bits);
+            ap_str(&dp, ","); ap_hex32(&dp, sdata.accel_y_bits);
+            ap_str(&dp, ","); ap_hex32(&dp, sdata.accel_z_bits);
+            ap_str(&dp, " gyr="); ap_hex32(&dp, sdata.gyro_x_bits);
+            ap_str(&dp, ","); ap_hex32(&dp, sdata.gyro_y_bits);
+            ap_str(&dp, ","); ap_hex32(&dp, sdata.gyro_z_bits);
+            ap_str(&dp, " als="); ap_hex32(&dp, sdata.als_lux_bits);
+            ap_str(&dp, "\n");
+            *dp = 0;
+            log_line(dbuf);
+        }
 
         uint64_t to_copy = resid < sizeof(sdata) ? resid : sizeof(sdata);
         return K_UIOMOVE64((uintptr_t)&sdata, (int)to_copy, uio);

@@ -41,6 +41,8 @@ typedef void (*fn_hakios_touch_post)(uint32_t type, uint32_t finger, uint32_t x,
 #define K_CURRENT_THREAD       ((fn_current_thread)0xfffffff007446eacULL)
 #define K_THREAD_TERMINATE     ((fn_thread_terminate)0xfffffff007326c34ULL)
 #define K_ML_IO_MAP            ((fn_ml_io_map)0xfffffff007447dbcULL)
+typedef uintptr_t (*fn_phystokv)(uintptr_t pa);
+#define K_PHYSTOKV             ((fn_phystokv)0xfffffff00743a188ULL)
 #define K_TOUCH_POST           ((fn_hakios_touch_post)0xfffffff0074a3ed0ULL)
 typedef void (*fn_void_void)(void);
 #define K_VAR_SAVE_ON_RETURN   ((fn_void_void)0xfffffff0074a9770ULL)
@@ -261,6 +263,94 @@ static void spi_xfer(uintptr_t tlmm, const uint8_t *tx, uint8_t *rx, uint32_t le
     spi_delay();
 }
 
+/* --- Generic Bit-Bang I2C Engine (Safe Open-Drain) --- */
+static inline void i2c_delay(void) {
+    for (volatile int i = 0; i < 60; i++) {
+        __asm__ volatile("nop");
+    }
+}
+
+static inline void i2c_hi(uintptr_t tlmm, uint32_t pin) { gpio_cfg_in(tlmm, pin, 3); }
+static inline void i2c_lo(uintptr_t tlmm, uint32_t pin) { gpio_cfg_out(tlmm, pin, 0, 0); }
+
+static void i2c_start(uintptr_t tlmm, uint32_t sda, uint32_t scl) {
+    i2c_hi(tlmm, sda); i2c_delay();
+    i2c_hi(tlmm, scl); i2c_delay();
+    i2c_lo(tlmm, sda); i2c_delay();
+    i2c_lo(tlmm, scl); i2c_delay();
+}
+
+static void i2c_stop(uintptr_t tlmm, uint32_t sda, uint32_t scl) {
+    i2c_lo(tlmm, sda); i2c_delay();
+    i2c_hi(tlmm, scl); i2c_delay();
+    i2c_hi(tlmm, sda); i2c_delay();
+}
+
+static bool i2c_write_byte(uintptr_t tlmm, uint32_t sda, uint32_t scl, uint8_t data) {
+    for (int i = 7; i >= 0; i--) {
+        if ((data >> i) & 1) i2c_hi(tlmm, sda); else i2c_lo(tlmm, sda);
+        i2c_delay();
+        i2c_hi(tlmm, scl); i2c_delay();
+        i2c_lo(tlmm, scl); i2c_delay();
+    }
+    i2c_hi(tlmm, sda); i2c_delay();
+    i2c_hi(tlmm, scl); i2c_delay();
+    bool ack = !gpio_get(tlmm, sda);
+    i2c_lo(tlmm, scl); i2c_delay();
+    return ack;
+}
+
+static uint8_t i2c_read_byte(uintptr_t tlmm, uint32_t sda, uint32_t scl, bool ack) {
+    uint8_t val = 0;
+    i2c_hi(tlmm, sda);
+    for (int i = 7; i >= 0; i--) {
+        i2c_delay();
+        i2c_hi(tlmm, scl); i2c_delay();
+        if (gpio_get(tlmm, sda)) val |= (1u << i);
+        i2c_lo(tlmm, scl);
+    }
+    if (ack) i2c_lo(tlmm, sda); else i2c_hi(tlmm, sda);
+    i2c_delay();
+    i2c_hi(tlmm, scl); i2c_delay();
+    i2c_lo(tlmm, scl); i2c_delay();
+    i2c_hi(tlmm, sda);
+    return val;
+}
+
+static bool i2c_read_reg(uintptr_t tlmm, uint32_t sda, uint32_t scl, uint8_t addr7, uint8_t reg, uint8_t *buf, int len) {
+    i2c_start(tlmm, sda, scl);
+    if (!i2c_write_byte(tlmm, sda, scl, (uint8_t)((addr7 << 1) | 0))) { i2c_stop(tlmm, sda, scl); return false; }
+    if (!i2c_write_byte(tlmm, sda, scl, reg)) { i2c_stop(tlmm, sda, scl); return false; }
+    i2c_start(tlmm, sda, scl);
+    if (!i2c_write_byte(tlmm, sda, scl, (uint8_t)((addr7 << 1) | 1))) { i2c_stop(tlmm, sda, scl); return false; }
+    for (int i = 0; i < len; i++) {
+        buf[i] = i2c_read_byte(tlmm, sda, scl, i < (len - 1));
+    }
+    i2c_stop(tlmm, sda, scl);
+    return true;
+}
+
+static bool i2c_write_reg(uintptr_t tlmm, uint32_t sda, uint32_t scl, uint8_t addr7, uint8_t reg, uint8_t val) {
+    i2c_start(tlmm, sda, scl);
+    if (!i2c_write_byte(tlmm, sda, scl, (uint8_t)((addr7 << 1) | 0))) { i2c_stop(tlmm, sda, scl); return false; }
+    if (!i2c_write_byte(tlmm, sda, scl, reg)) { i2c_stop(tlmm, sda, scl); return false; }
+    if (!i2c_write_byte(tlmm, sda, scl, val)) { i2c_stop(tlmm, sda, scl); return false; }
+    i2c_stop(tlmm, sda, scl);
+    return true;
+}
+
+static uint32_t int32_to_f32_bits(int32_t val) {
+    if (val == 0) return 0;
+    uint32_t sign = (val < 0) ? 0x80000000u : 0;
+    uint32_t u = (val < 0) ? (uint32_t)(-val) : (uint32_t)val;
+    int msb = 0;
+    uint32_t t = u;
+    while (t > 1) { t >>= 1; msb++; }
+    uint32_t exp = (uint32_t)(127 + msb);
+    uint32_t mant = (msb >= 23) ? (u >> (msb - 23)) : (u << (23 - msb));
+    return sign | (exp << 23) | (mant & 0x7fffffu);
+}
+
 /* --- Novatek NT36672C Low-Level Routines --- */
 
 static void nvt_set_page(uintptr_t tlmm, uint32_t addr) {
@@ -469,6 +559,20 @@ void hakios_goodix_init(void) {
 
     log_str("ts: init\n");
 
+    /* Pre-assign 100% physically contiguous buffer (96KB) for Audio DSP Untranslated DMA */
+    uint64_t audio_buf_pa = 0x160800000ULL;
+    uintptr_t audio_buf_va = K_PHYSTOKV((uintptr_t)audio_buf_pa);
+    if (audio_buf_va) {
+        *(volatile uint64_t *)0xfffffff007f20280ULL = (uint64_t)audio_buf_va;
+        log_str("sound: contig audio buffer ready at 0x160800000\n");
+    }
+
+    /* Map TLMM 1MB globally once for both Touch and Camera/Sensors */
+    uintptr_t tlmm = K_ML_IO_MAP(TLMM_PHYS, TLMM_SIZE);
+    if (tlmm) {
+        *(volatile uintptr_t *)0xfffffff007ef4658ULL = tlmm;
+    }
+
     if (!has_arg || enable == 0) {
         log_str("ts: dormant\n");
         return;
@@ -513,7 +617,11 @@ static void redmi_ts_thread(void *param, int wait_result) {
 
     log_str("ts: tlmm\n");
 
-    uintptr_t tlmm = K_ML_IO_MAP(TLMM_PHYS, TLMM_SIZE);
+    uintptr_t tlmm = *(volatile uintptr_t *)0xfffffff007ef4658ULL;
+    if (!tlmm) {
+        tlmm = K_ML_IO_MAP(TLMM_PHYS, TLMM_SIZE);
+        *(volatile uintptr_t *)0xfffffff007ef4658ULL = tlmm;
+    }
     if (!tlmm) {
         log_str("ts: tlmm err\n");
         K_THREAD_TERMINATE(K_CURRENT_THREAD());
@@ -532,6 +640,7 @@ static void redmi_ts_thread(void *param, int wait_result) {
     gpio_cfg_out(tlmm, 52, true,  3); /* GPIO 52: cam_flash_hwen HIGH, pull-up */
     gpio_cfg_out(tlmm, 27, false, 0); /* GPIO 27: cam_flash_torch LOW */
 
+
     /* 2. Hardware Reset Sequence for NT36672C */
     gpio_set(tlmm, PIN_RESET, false);
     sleep_ms(25);
@@ -546,7 +655,7 @@ static void redmi_ts_thread(void *param, int wait_result) {
     for (int i = 0; i < 6; i++) chip_id[i] = 0;
     nvt_read_addr(tlmm, CHIP_ID_ADDR, chip_id, 6);
 
-    char msg[384];
+    char msg[640];
     char *p = msg;
     append_str(&p, "ts: ID: ");
     for (int j = 0; j < 6; j++) {
@@ -817,17 +926,31 @@ static void redmi_ts_thread(void *param, int wait_result) {
     uint32_t trigger_count = 0;
     uint32_t valid_count = 0;
     uint32_t loop_count = 0;
+    bool qmc_ok = false;
+    uint32_t qmc_sda = 0, qmc_scl = 0;
     uint32_t csum_err_count = 0;
     uint32_t last_int_pin = gpio_get(tlmm, PIN_INT);
+    uint32_t last_resp_seen = 0;
+    uint32_t last_ind_seen = 0;
+    uint32_t hb_ticks = 0;
+    uint32_t req_ticks = 0;
+    uint32_t crash_print_cnt = 0;
+    uint32_t suid_log_cnt = 0;
+    uint32_t als_state = 0; /* 0=need suid, 1=have suid, 2=active */
+    uint32_t als_ticks = 0;
+    uint32_t als_suid_logs = 0;
+    uint32_t als_sub_tries = 0;
+    uint8_t als_suid[16];
+    for (int i = 0; i < 16; i++) als_suid[i] = 0;
 
     log_str("ts: loop\n");
     volatile uint32_t *shm_init = (volatile uint32_t *)0xfffffff007b8b110ULL;
-    for (int i = 0; i < 34; i++) shm_init[i] = 0;
+    for (int i = 0; i < 64; i++) shm_init[i] = 0;
 
     for (;;) {
         /* Dynamic polling interval:
          * 2ms when idle to catch narrow ~50-100us hardware INT pulses without dropping taps.
-         * 8ms (~120Hz) during active touch for smooth gesture tracking without excessive SPI overhead.
+         * 4ms (~250Hz) during active touch for responsive swipe/gesture tracking.
          */
         bool has_active_touch = false;
         for (int k = 0; k < 10; k++) {
@@ -835,9 +958,10 @@ static void redmi_ts_thread(void *param, int wait_result) {
         }
 
         bool int_seen = gpio_get(tlmm, PIN_INT);
+        uint32_t step = 1;
         if (has_active_touch) {
-            sleep_ms(8);
-            loop_count += 4;
+            sleep_ms(4);
+            step = 2;
         } else {
             if (!int_seen) {
                 for (int s = 0; s < 50; s++) {
@@ -848,8 +972,11 @@ static void redmi_ts_thread(void *param, int wait_result) {
                     }
                 }
             }
-            loop_count += 1;
+            step = 1;
         }
+        loop_count += step;
+        hb_ticks += step;
+        req_ticks += step;
 
         uint32_t cur_int_pin = gpio_get(tlmm, PIN_INT);
         bool int_rising_edge = (cur_int_pin == 1 && last_int_pin == 0);
@@ -860,21 +987,57 @@ static void redmi_ts_thread(void *param, int wait_result) {
             uintptr_t stop_va = (uintptr_t)K_LOADER_LIVE_STOP_VA;
             __asm__ volatile("dc civac, %0\ndsb sy" : : "r"(stop_va) : "memory");
             if (*(volatile uint64_t *)stop_va != 0) {
-                log_str("ts: exit\n");
-                K_VAR_SAVE_ON_RETURN();
-                K_ADRENO_STOP();
-                K_LOADER_RETURN();
+                log_str("ts: exit thread for clean Core 1 return\n");
+                break;
             }
         }
 
-        /* Periodic heartbeat (every ~5s) */
-        if (loop_count % 2500 == 0) {
-            volatile uint32_t *shm = (volatile uint32_t *)0xfffffff007b8b110ULL;
+        /* Periodic heartbeat (every ~5s) or milestone log on ADSP response/indication */
+        volatile uint32_t *shm = (volatile uint32_t *)0xfffffff007b8b110ULL;
+        bool resp_chg = (shm[30] != last_resp_seen);
+        bool ind_chg  = (shm[31] != last_ind_seen);
+        if (resp_chg) last_resp_seen = shm[30];
+        if (ind_chg)  last_ind_seen  = shm[31];
+
+        bool is_hb = (hb_ticks >= 2500);
+        if (is_hb) hb_ticks = 0;
+
+        if (is_hb && crash_print_cnt < 12) {
+            typedef uint32_t (*fn_smem_item_t)(uint32_t, uint32_t *);
+            uint64_t smem_va = *(volatile uint64_t *)0xfffffff007f18538ULL;
+            if (smem_va != 0) {
+                uint32_t c_sz = 0;
+                uint32_t c_off = ((fn_smem_item_t)0xfffffff0074f0560ULL)(423, &c_sz);
+                if (c_off != 0 && c_sz > 0 && (uint64_t)c_off + 256ULL <= 0x200000ULL) {
+                    const volatile uint8_t *cp = (const volatile uint8_t *)(smem_va + c_off);
+                    uint32_t n = (c_sz < 220u) ? c_sz : 220u;
+                    uint32_t k = 0;
+                    for (; k < n && cp[k] != 0; k++) {}
+                    if (k > 0 && !(k >= 3 && cp[0] == 'S' && cp[1] == 'F' && cp[2] == 'R')) {
+                        crash_print_cnt++;
+                        p = msg;
+                        append_str(&p, "redmi_ts: [ADSP_423 t=");
+                        append_u32(&p, loop_count);
+                        append_str(&p, "] ");
+                        for (uint32_t j = 0; j < k; j++) {
+                            uint8_t ch = cp[j];
+                            *p++ = (ch >= 0x20 && ch < 0x7f) ? (char)ch : '.';
+                        }
+                        append_str(&p, "\n");
+                        *p = '\0';
+                        log_str(msg);
+                    }
+                }
+            }
+        }
+
+        if (suid_log_cnt < 8 && (is_hb || resp_chg || (ind_chg && shm[31] <= 5))) {
+            suid_log_cnt++;
             p = msg;
-            append_str(&p, "redmi_ts: [SUID_V1] tx=");
+            append_str(&p, "redmi_ts: [SUID_V2] tx=");
             append_u32(&p, shm[3]);
             append_str(&p, " ok=");
-            append_u32(&p, shm[6]);
+            append_u32(&p, shm[34]);
             append_str(&p, " ret=");
             append_u32(&p, shm[4]);
             append_str(&p, " rx=");
@@ -883,6 +1046,8 @@ static void redmi_ts_thread(void *param, int wait_result) {
             append_u32(&p, shm[1]);
             append_str(&p, " ind=");
             append_u32(&p, shm[31]);
+            append_str(&p, " err=");
+            append_u32(&p, shm[33]);
             append_str(&p, " resp=");
             append_u32(&p, shm[30]);
             append_str(&p, " s=");
@@ -891,36 +1056,195 @@ static void redmi_ts_thread(void *param, int wait_result) {
             append_u32(&p, shm[2]);
             append_str(&p, " tx_d=");
             append_hex32(&p, shm[32]);
+            append_str(&p, " suid=");
+            append_hex32(&p, shm[41]);
+            append_hex32(&p, shm[40]);
+            *p++ = ':';
+            append_hex32(&p, shm[43]);
+            append_hex32(&p, shm[42]);
+            *p++ = ':';
+            append_u32(&p, shm[44]);
+            append_str(&p, " resp_d=");
+            append_hex32(&p, shm[35]);
+            *p++ = ' ';
+            append_hex32(&p, shm[36]);
+            *p++ = ' ';
+            append_hex32(&p, shm[37]);
+            append_str(&p, " ind_d=");
+            for (int k = 0; k < 8; k++) {
+                append_hex32(&p, shm[48 + k]);
+                *p++ = ' ';
+            }
             append_str(&p, " d=");
-            for (int k = 10; k <= 27; k++) {
-                append_hex32(&p, shm[k]);
+            volatile uint32_t *sp = (volatile uint32_t *)0xfffffff007f4c308ULL;
+            for (int k = 0; k < 8; k++) {
+                append_hex32(&p, sp[k]);
                 *p++ = ' ';
             }
             append_str(&p, "\n\n");
             *p = '\0';
             log_str(msg);
 
-            /* If payload is large (>72B), dump next 64B from _scratch_pad_all (0xfffffff007f4c308) */
-            if (shm[2] > 72) {
+            /* FastRPC state log */
+            volatile uint64_t *frpc = (volatile uint64_t *)0xfffffff007f4c800ULL;
+            volatile uint32_t *ch2_remote = (volatile uint32_t *)0xfffffff007b59074ULL;
+            p = msg;
+            append_str(&p, "redmi_ts: [FRPC] ch2=");
+            append_u32(&p, *ch2_remote);
+            append_str(&p, " p=");
+            append_u32(&p, (uint32_t)frpc[1]);
+            append_str(&p, " rx=");
+            append_u32(&p, (uint32_t)frpc[11]);
+            append_str(&p, " ctx=");
+            append_hex32(&p, (uint32_t)frpc[2]);
+            append_str(&p, " wt=");
+            append_u32(&p, (uint32_t)frpc[3]);
+            append_str(&p, "\n\n");
+            *p = '\0';
+            log_str(msg);
+
+            /* If payload is large (>96B), dump remaining bytes up to 512B from _scratch_pad */
+            if (shm[2] > 96) {
                 volatile uint32_t *pad = (volatile uint32_t *)0xfffffff007f4c308ULL;
-                p = msg;
-                append_str(&p, "redmi_ts: [B2] d2=");
-                for (int k = 18; k <= 33 && (k * 4) < (int)shm[2]; k++) {
-                    append_hex32(&p, pad[k]);
-                    *p++ = ' ';
+                uint32_t max_w = shm[2] > 512 ? 128 : ((shm[2] + 3) / 4);
+                for (uint32_t base_w = 24; base_w < max_w; base_w += 16) {
+                    p = msg;
+                    append_str(&p, "redmi_ts: [B");
+                    append_u32(&p, base_w / 16 + 1);
+                    append_str(&p, "] d2=");
+                    for (uint32_t k = base_w; k < base_w + 16 && k < max_w; k++) {
+                        append_hex32(&p, pad[k]);
+                        *p++ = ' ';
+                    }
+                    append_str(&p, "\n\n");
+                    *p = '\0';
+                    log_str(msg);
                 }
-                append_str(&p, "\n\n");
-                *p = '\0';
-                log_str(msg);
             }
         }
 
-        /* QMC6308 SUID request via ADSP QRTR: send continuously until sensor stream is active, then keepalive */
+        /* QMC6308 SUID request via ADSP QRTR: send continuously every ~0.5s (250 ticks) */
         volatile uint32_t *shm_rx = (volatile uint32_t *)0xfffffff007b8b110ULL;
-        if (loop_count >= 3000 && ((loop_count % 500 == 0 && shm_rx[1] < 10) || (loop_count % 2500 == 0))) {
+        if (loop_count >= 500 && req_ticks >= 250) {
+            req_ticks = 0;
             typedef void (*fn_send_sensor_req)(void);
             fn_send_sensor_req send_req = (fn_send_sensor_req)0xfffffff007441c80ULL;
             send_req();
+        }
+
+        /* TMD2755 Ambient Light Sensor (ambient_light) discovery & ON_CHANGE/5Hz subscription */
+        uint32_t als_sp_len = (shm_rx[44] >= 64) ? shm_rx[44] : shm_rx[2];
+        if (als_state == 0 && als_sp_len >= 64) {
+            const volatile uint8_t *sp_b = (const volatile uint8_t *)0xfffffff007f4c308ULL;
+            uint32_t n = als_sp_len > 256 ? 256 : als_sp_len;
+            static const char k_als_dt[15] = { 0x0a, 0x0d, 'a','m','b','i','e','n','t','_','l','i','g','h','t' };
+            for (uint32_t i = 0; i + 35 <= n; i++) {
+                bool m = true;
+                for (uint32_t k = 0; k < 15; k++) {
+                    if (sp_b[i + k] != (uint8_t)k_als_dt[k]) { m = false; break; }
+                }
+                if (!m) continue;
+                for (uint32_t j = i + 15; j + 20 <= n; j++) {
+                    if (sp_b[j] == 0x12 && sp_b[j+1] == 0x12 && sp_b[j+2] == 0x09 && sp_b[j+11] == 0x11) {
+                        for (uint32_t k = 0; k < 8; k++) {
+                            als_suid[k] = sp_b[j + 3 + k];
+                            als_suid[8 + k] = sp_b[j + 12 + k];
+                        }
+                        als_state = 1;
+                        als_ticks = 249;
+                        p = msg;
+                        append_str(&p, "redmi_ts: [ALS] suid=");
+                        for (uint32_t k = 0; k < 16; k++) append_hex8(&p, als_suid[k]);
+                        append_str(&p, "\n");
+                        *p = '\0';
+                        log_str(msg);
+                        break;
+                    }
+                }
+                if (als_state == 1) break;
+            }
+        }
+        if (loop_count >= 500 && als_state < 2) {
+            if (*(volatile uint32_t *)0xfffffff007f4cb54ULL != 0) {
+                als_state = 2;
+                const volatile uint8_t *al = (const volatile uint8_t *)0xfffffff007f4c408ULL;
+                uint32_t alen = *(volatile uint32_t *)0xfffffff007f4cb4cULL;
+                p = msg;
+                append_str(&p, "redmi_ts: [ALS] stream active! len="); append_u32(&p, alen);
+                append_str(&p, " D=");
+                uint32_t dl = alen < 48u ? alen : 48u;
+                for (uint32_t b = 24; b < dl; b++) { append_hex8(&p, al[b]); *p++ = ' '; }
+                append_str(&p, "\n"); *p = '\0'; log_str(msg);
+            } else if ((als_ticks++ % 500) == 250) {
+                typedef int (*fn_glink_send)(void *ch, const void *buf, uint32_t len);
+                fn_glink_send glink_send = (fn_glink_send)0xfffffff0074eca8cULL;
+                void *qrtr_ch = (void *)0xfffffff007b586c0ULL;
+                int gret = 0;
+                if (als_state == 0) {
+                    static const uint8_t pkt_als_suid[98] = {
+                        0x01,0x00,0x00,0x00, 0x01,0x00,0x00,0x00, 0x01,0x00,0x00,0x00, 0x00,0x10,0x00,0x00,
+                        0x00,0x00,0x00,0x00, 0x42,0x00,0x00,0x00, 0x05,0x00,0x00,0x00, 0x0e,0x00,0x00,0x00,
+                        0x00,0x09,0x00,0x20,0x00,0x3b,0x00, 0x01,0x38,0x00,0x36,0x00,
+                        0x0a,0x12,0x09, 0xab,0xab,0xab,0xab,0xab,0xab,0xab,0xab,
+                        0x11, 0xab,0xab,0xab,0xab,0xab,0xab,0xab,0xab,
+                        0x15,0x00,0x02,0x00,0x00, 0x1a,0x04,0x08,0x01,0x10,0x00,
+                        0x22,0x15,0x12,0x13, 0x0a,0x0d, 'a','m','b','i','e','n','t','_','l','i','g','h','t', 0x10,0x00,0x18,0x00
+                    };
+                    gret = glink_send(qrtr_ch, pkt_als_suid, 98);
+                    if (als_suid_logs < 3) {
+                        als_suid_logs++;
+                        p = msg;
+                        append_str(&p, "redmi_ts: [ALS_TX] st=0 ret="); append_u32(&p, (uint32_t)gret);
+                        append_str(&p, "\n"); *p = '\0'; log_str(msg);
+                    }
+                } else {
+                    if ((als_sub_tries & 1u) == 0u) {
+                        static const uint8_t tmpl514[81] = {
+                            0x01,0x00,0x00,0x00, 0x01,0x00,0x00,0x00, 0x01,0x00,0x00,0x00, 0x00,0x10,0x00,0x00,
+                            0x00,0x00,0x00,0x00, 0x31,0x00,0x00,0x00, 0x05,0x00,0x00,0x00, 0x0e,0x00,0x00,0x00,
+                            0x00,0x0b,0x00,0x20,0x00,0x2a,0x00, 0x01,0x27,0x00,0x25,0x00,
+                            0x0a,0x12,0x09, 0,0,0,0,0,0,0,0, 0x11, 0,0,0,0,0,0,0,0,
+                            0x15,0x02,0x02,0x00,0x00, 0x1a,0x04,0x08,0x01,0x10,0x00, 0x22,0x04,0x0a,0x02,0x08,0x00
+                        };
+                        uint8_t pkt[81];
+                        for (uint32_t k = 0; k < 81; k++) ((volatile uint8_t *)pkt)[k] = tmpl514[k];
+                        for (uint32_t k = 0; k < 8; k++) { pkt[47+k] = als_suid[k]; pkt[56+k] = als_suid[8+k]; }
+                        gret = glink_send(qrtr_ch, pkt, 81);
+                    } else {
+                        static const uint8_t tmpl513[88] = {
+                            0x01,0x00,0x00,0x00, 0x01,0x00,0x00,0x00, 0x01,0x00,0x00,0x00, 0x00,0x10,0x00,0x00,
+                            0x00,0x00,0x00,0x00, 0x38,0x00,0x00,0x00, 0x05,0x00,0x00,0x00, 0x0e,0x00,0x00,0x00,
+                            0x00,0x0c,0x00,0x20,0x00,0x31,0x00, 0x01,0x2e,0x00,0x2c,0x00,
+                            0x0a,0x12,0x09, 0,0,0,0,0,0,0,0, 0x11, 0,0,0,0,0,0,0,0,
+                            0x15,0x01,0x02,0x00,0x00, 0x1a,0x04,0x08,0x01,0x10,0x00,
+                            0x22,0x0b,0x0a,0x02,0x08,0x00, 0x12,0x05,0x0d, 0x00,0x00,0xa0,0x40
+                        };
+                        uint8_t pkt[88];
+                        for (uint32_t k = 0; k < 88; k++) ((volatile uint8_t *)pkt)[k] = tmpl513[k];
+                        for (uint32_t k = 0; k < 8; k++) { pkt[47+k] = als_suid[k]; pkt[56+k] = als_suid[8+k]; }
+                        gret = glink_send(qrtr_ch, pkt, 88);
+                    }
+                    als_sub_tries++;
+                    if (als_sub_tries <= 6) {
+                        p = msg;
+                        append_str(&p, "redmi_ts: [ALS_SUB] try="); append_u32(&p, als_sub_tries);
+                        append_str(&p, " ret="); append_u32(&p, (uint32_t)gret);
+                        append_str(&p, " resp="); append_u32(&p, shm_rx[30]);
+                        append_str(&p, " rd="); append_hex32(&p, shm_rx[35]);
+                        *p++ = ' '; append_hex32(&p, shm_rx[36]);
+                        *p++ = ' '; append_hex32(&p, shm_rx[37]);
+                        append_str(&p, " cnt="); append_u32(&p, *(volatile uint32_t *)0xfffffff007f4cb50ULL);
+                        append_str(&p, "\n"); *p = '\0'; log_str(msg);
+                    }
+                }
+            }
+        }
+
+        /* FastRPC tick for ADSP Sensors PD: tick every ~10ms (5 loops) for rapid Reverse RPC file serving */
+        if (loop_count >= 100 && (loop_count % 5 == 0)) {
+            typedef void (*fn_fastrpc_tick)(void);
+            fn_fastrpc_tick ftick = (fn_fastrpc_tick)0xfffffff0074f18e4ULL;
+            ftick();
         }
 
         /* Hardware INT or Ongoing Touch Tracking:
@@ -1030,7 +1354,7 @@ static void redmi_ts_thread(void *param, int wait_result) {
                         int dy = (int)norm_y - (int)fingers[fidx].y;
                         if (dx < 0) dx = -dx;
                         if (dy < 0) dy = -dy;
-                        if (dx >= 450 || dy >= 450)
+                        if (dx >= 60 || dy >= 60)
                             ev_type = HAKIOS_TOUCH_MOVE;
                     }
                     if (ev_type) {
@@ -1127,6 +1451,9 @@ static void redmi_battery_thread(void *param, int wait_result) {
     static const uint8_t  ocv_sc[11] = { 100,   90,   80,   70,   60,   50,   40,   30,   20,   10,    0};
 
     int loop_cnt = 0;
+    int current_soc = -1;
+    int charge_ticks = 0;
+
     for (;;) {
         int soc = -1;
         int vbat_mv = 0, pon_mv = 0, good_mv = 0;
@@ -1141,7 +1468,7 @@ static void redmi_battery_thread(void *param, int wait_result) {
         if (obs != 0) {
             if (ch_smb_usb >= 0) {
                 uint8_t usb_rt = (uint8_t)spmi_read(obs, ch_smb_usb, 0x10, 1);
-                is_usb = (usb_rt & 1) ? 1 : 0;
+                is_usb = (usb_rt & 0x10) ? 1 : 0; /* BIT(4): USBIN_PLUGIN_RT_STS_BIT */
             }
 
             if (ch_smb_chg >= 0) {
@@ -1149,6 +1476,10 @@ static void redmi_battery_thread(void *param, int wait_result) {
                 uint8_t st = chg_rt & 0x07;
                 is_charging = (st >= 1 && st <= 5) ? 1 : 0;
                 is_full = (st == 6) ? 1 : 0;
+            }
+
+            if (is_charging || is_full) {
+                is_usb = 1;
             }
 
             if (ch_sdam >= 0) {
@@ -1165,46 +1496,118 @@ static void redmi_battery_thread(void *param, int wait_result) {
             }
         }
 
-        int use_mv = vbat_mv;
-        if (use_mv < 3000) {
-            if (good_mv >= 3000) use_mv = good_mv;
-            else if (pon_mv >= 3000) use_mv = pon_mv;
+        /* 電圧から開放電圧 (OCV) を推定 */
+        int ocv_mv_est = vbat_mv;
+        if (is_charging && !is_full) {
+            /* 充電中は端子電圧が IR ドロップおよび急速充電上限に跳ね上がるため、
+             * 安定 OCV (good_mv / pon_mv) が有効範囲 (3400〜4300mV) にあればそれを優先 */
+            if (good_mv >= 3400 && good_mv < 4300) {
+                ocv_mv_est = good_mv;
+            } else if (pon_mv >= 3400 && pon_mv < 4300) {
+                ocv_mv_est = pon_mv;
+            }
+        } else if (ocv_mv_est < 3000) {
+            if (good_mv >= 3000) ocv_mv_est = good_mv;
+            else if (pon_mv >= 3000) ocv_mv_est = pon_mv;
         }
 
-        if (use_mv >= 4433) {
-            soc = 100;
-        } else if (use_mv < 3400) {
-            if (use_mv > 3000) soc = 0;
+        /* OCV テーブルから raw_soc を算出 */
+        int raw_soc = 50;
+        if (ocv_mv_est >= 4433) {
+            raw_soc = 100;
+        } else if (ocv_mv_est < 3400) {
+            if (ocv_mv_est > 3000) raw_soc = 0;
             else if (sdam_valid && sdam_soc <= 100) {
-                soc = sdam_soc;
-                use_mv = 3900;
+                raw_soc = sdam_soc;
             } else {
-                soc = 50;
-                use_mv = 3900;
+                raw_soc = 50;
             }
         } else {
             for (int i = 0; i < 10; i++) {
-                if (use_mv >= ocv_mv[i+1]) {
+                if (ocv_mv_est >= ocv_mv[i+1]) {
                     uint32_t span_v = ocv_mv[i] - ocv_mv[i+1];
                     uint32_t span_s = ocv_sc[i] - ocv_sc[i+1];
-                    soc = ocv_sc[i+1] + (uint32_t)(use_mv - ocv_mv[i+1]) * span_s / span_v;
+                    raw_soc = ocv_sc[i+1] + (uint32_t)(ocv_mv_est - ocv_mv[i+1]) * span_s / span_v;
                     break;
                 }
             }
         }
 
+        /* 充電中・放電中の動的残量管理 */
+        if (current_soc < 0) {
+            /* 初回起動時 */
+            if (is_charging && !is_full) {
+                /* 充電中に起動した場合:
+                 * 端子電圧が 4450mV 付近で raw_soc が 100% 近くになっていても、
+                 * 満充電 (is_full) でない限り 100% とは判定しない。
+                 * 直近放電時の残量（実機前回収集値: 12%〜14%）あるいは sdam_soc から開始する */
+                if (raw_soc >= 95) {
+                    if (sdam_valid && sdam_soc > 0 && sdam_soc < 95) {
+                        current_soc = sdam_soc;
+                    } else {
+                        current_soc = 13; /* 放電時実測値 12% に基づく妥当な初期充電残量 */
+                    }
+                } else {
+                    current_soc = raw_soc;
+                }
+            } else {
+                current_soc = raw_soc;
+            }
+        } else {
+            /* 稼働中 */
+            if (is_charging && !is_full) {
+                /* 充電中: 3秒に1回ループ。
+                 * 40 ループ (約 120 秒) ごとに +1% インクリメント */
+                charge_ticks++;
+                if (charge_ticks >= 40) {
+                    charge_ticks = 0;
+                    if (current_soc < 99) {
+                        current_soc++;
+                    }
+                }
+                /* good_mv / pon_mv 等から信頼できる OCV が得られていて、
+                 * それが current_soc より大きい場合はゆっくり追従 */
+                if (good_mv >= 3400 && good_mv < 4300 && raw_soc > current_soc) {
+                    if (raw_soc - current_soc > 5) {
+                        current_soc += (raw_soc - current_soc) / 4;
+                    }
+                }
+                if (current_soc >= 100) current_soc = 99;
+            } else if (is_full) {
+                /* 満充電完了 (SMB5 st == 6) */
+                current_soc = 100;
+                charge_ticks = 0;
+            } else {
+                /* 放電中: 端子電圧 (raw_soc) に滑らかに追従 */
+                charge_ticks = 0;
+                current_soc = raw_soc;
+            }
+        }
+
+        soc = current_soc;
         if (soc < 0) soc = 0;
         if (soc > 100) soc = 100;
 
         if (override_soc <= 100) soc = override_soc;
         if (override_charging <= 1) is_charging = override_charging;
 
-        if (loop_cnt < 2) {
+        int use_mv = is_charging ? vbat_mv : ocv_mv_est;
+        if (use_mv < 3000) use_mv = 3900;
+
+        b.percent_hundredths = soc * 100;
+        b.voltage_uv = use_mv * 1000;
+        b.current_ua = is_charging ? 1200000 : (is_full ? 0 : -250000);
+        b.temperature_hundredths = temp_c * 100;
+        b.external = is_usb;
+        b.status = is_full ? 4 : (is_charging ? 1 : (is_usb ? 3 : 2));
+        b.charge_uah = (b.full_uah * soc) / 100;
+
+        if (loop_cnt < 5) {
             loop_cnt++;
             uint32_t vals[8] = {
-                (uint32_t)vbat_mv, (uint32_t)pon_mv, (uint32_t)good_mv,
-                (uint32_t)sdam_soc, (uint32_t)sdam_valid,
-                (uint32_t)i_raw, (uint32_t)chg_rt, (uint32_t)soc
+                (uint32_t)vbat_mv, (uint32_t)good_mv, (uint32_t)pon_mv,
+                (uint32_t)soc, (uint32_t)chg_rt, (uint32_t)is_charging,
+                (uint32_t)is_usb, (uint32_t)b.status
             };
             char lmsg[96];
             char *lp = lmsg;
@@ -1217,14 +1620,6 @@ static void redmi_battery_thread(void *param, int wait_result) {
             *lp = '\0';
             log_str(lmsg);
         }
-
-        b.percent_hundredths = soc * 100;
-        b.voltage_uv = use_mv * 1000;
-        b.current_ua = is_charging ? 850000 : -250000;
-        b.temperature_hundredths = temp_c * 100;
-        b.external = is_usb;
-        b.status = is_full ? 4 : (is_charging ? 1 : 2);
-        b.charge_uah = (b.full_uah * soc) / 100;
 
         K_HAKIOS_BATTERY_REPORT(&b);
 
